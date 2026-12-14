@@ -13,7 +13,7 @@ import (
 	"unicode/utf8"
 )
 
-const version = "0.1.1"
+const version = "0.1.2"
 
 // Config describes one Web project. Key is the private Server key.
 type Config struct {

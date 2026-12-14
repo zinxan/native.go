@@ -96,9 +96,10 @@ collect:
 	}
 
 	body, err := json.Marshal(struct {
-		BatchID string            `json:"batch_id"`
-		Entries []requestActivity `json:"entries"`
-	}{uuid.NewString(), entries})
+		BatchID      string            `json:"batch_id"`
+		AllowPartial bool              `json:"allow_partial"`
+		Entries      []requestActivity `json:"entries"`
+	}{BatchID: uuid.NewString(), AllowPartial: true, Entries: entries})
 	if err != nil {
 		w.report.Failed += uint64(len(entries))
 	} else {
