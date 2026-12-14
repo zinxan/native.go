@@ -36,6 +36,7 @@ type event struct {
 	Context     eventContext `json:"context"`
 	Message     string       `json:"message,omitempty"`
 	Exception   *exception   `json:"exception,omitempty"`
+	Fingerprint []string     `json:"fingerprint,omitempty"`
 }
 
 type sdk struct {
@@ -125,7 +126,7 @@ func (c *Client) capture(r *http.Request, status int, e event) (string, error) {
 			state.reported.Store(true)
 		}
 	}
-	if err = c.enqueue(delivery{id: e.ID, body: body}); err != nil {
+	if err = c.enqueue(c.events, job{event: delivery{id: e.ID, body: body}}); err != nil {
 		return "", err
 	}
 	return e.ID, nil

@@ -7,7 +7,7 @@ Report errors from a Go 1.25+ web service to a NativeWatch **Web** project. Use 
 Run this command in the directory containing your application's `go.mod`.
 
 ```sh
-go get github.com/zinxan/native.go@v0.1.0
+go get github.com/zinxan/native.go@v0.1.1
 ```
 
 Import `"github.com/zinxan/native.go"` and use the package name `nativewatch`.
@@ -17,9 +17,9 @@ Import `"github.com/zinxan/native.go"` and use the package name `nativewatch`.
 If you downloaded the NativeWatch Go archive, use these commands instead. Keep the extracted directory in the project so builds can resolve the local module.
 
 ```sh
-tar -xzf native-go-0.1.0.tar.gz
+tar -xzf native-go-0.1.1.tar.gz
 go mod edit -replace=github.com/zinxan/native.go=./native-go
-go get github.com/zinxan/native.go@v0.1.0
+go get github.com/zinxan/native.go@v0.1.1
 ```
 
 ## Configure the server
@@ -85,10 +85,12 @@ With the environment above set to a development project, run `go run ./examples/
 
 ## Privacy, usage and delivery
 
-- Route templates come from the Go ServeMux. The SDK omits unmatched paths, raw URLs, URL parameters, IP addresses, hostnames, request headers, cookies, bodies and absolute source paths. Error strings, panic values and messages can contain personal information. Use safe messages and apply your own consent policy before enabling reporting for a request.
+- Route templates come from the Go ServeMux. The SDK omits CONNECT redirect paths, unmatched paths, raw URLs, URL parameters, IP addresses, hostnames, request headers, cookies, bodies and absolute source paths. Error strings, panic values and messages can contain personal information. Use safe messages and apply your own consent policy before enabling reporting for a request.
 - Set `NATIVEWATCH_CAPTURE_REQUESTS=true` to also record method, route template, status and duration for completed requests. This is off by default. Each request activity uses one additional event of the project's allowance.
 - Set `NATIVEWATCH_URL` for a self-hosted API. Remote endpoints require HTTPS. The SDK permits HTTP on loopback and never follows redirects. You can also construct a client with `nativewatch.New(nativewatch.Config{Key: key})`.
-- Each client has a 128-item in-memory queue. A full queue drops new work and returns an error on manual capture. The worker retries temporary transport failures once with the same ID, observes Retry-After up to 24 hours, and treats quota exhaustion as a rejection. During server backoff longer than two seconds, submissions count as failed. The queue does not survive process termination.
+- Errors and optional request tracking have separate 128-entry queues and retry timers. The SDK batches up to 64 activities over 100 ms. A flush sends partial batches immediately. Counts reflect individual events, including every entry in a batch.
+- A full queue drops new work. A manual capture reports that failure to the caller. Each worker retries transient failures once using the original ID, honors Retry-After up to 24 hours and treats exhausted monthly quota as rejection. During backoff longer than two seconds, submissions to that worker count as failed. Queues are in memory only.
+- Set `NATIVEWATCH_RELEASE` to your application's deploy ID or Git SHA to filter errors by release. Automatic 5xx reports group by HTTP status, method and registered route, keeping `/v1/orders/{id}` and `/v2/orders/{id}` separate.
 - For JavaScript errors, install the hosted script separately with a **Browser** key and allowed origins. Never send a Server key to the browser.
 
 MIT licensed.

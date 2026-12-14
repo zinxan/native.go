@@ -2,7 +2,7 @@ package nativewatch
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/felixge/httpsnoop"
-	"github.com/google/uuid"
 )
 
 type requestState struct{ reported atomic.Bool }
@@ -34,10 +33,17 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 		}()
 		m := httpsnoop.CaptureMetrics(next, w, r)
 		if m.Code >= 500 && m.Code < 600 && !state.reported.Load() {
-			info := requestDetails(r, m.Code)
-			c.capture(r, m.Code, event{Level: Error, Exception: &exception{
-				Type: fmt.Sprintf("HTTP %d", m.Code), Value: strings.TrimSpace(info.Method + " " + info.Route),
-			}})
+			kind := fmt.Sprintf("HTTP %d", m.Code)
+			label := strings.TrimSpace(r.Method + " " + routeTemplate(r, m.Code))
+			// Match ordinary frameless exceptions, preserving even digits in a registered route.
+			group := label
+			if len(group) > 255 {
+				group = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(label)))
+			}
+			c.capture(r, m.Code, event{
+				Level: Error, Fingerprint: []string{kind, group},
+				Exception: &exception{Type: kind, Value: c.clean(label, 1024)},
+			})
 		}
 		if c.config.CaptureRequests {
 			c.recordRequest(r, m)
@@ -46,12 +52,19 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 }
 
 // Use a registered template, never the incoming URL, path parameters, address or headers.
-func requestDetails(r *http.Request, status int) *requestInfo {
-	route := ""
-	if i := strings.IndexByte(r.Pattern, '/'); i >= 0 {
-		route = limit(r.Pattern[i:], 1024)
+func routeTemplate(r *http.Request, status int) string {
+	// ServeMux may set Pattern to the concrete redirect target for CONNECT.
+	if r.Method == http.MethodConnect && status >= 300 && status < 400 {
+		return ""
 	}
-	return &requestInfo{Method: limit(r.Method, 32), Route: route, Status: status}
+	if i := strings.IndexByte(r.Pattern, '/'); i >= 0 {
+		return r.Pattern[i:]
+	}
+	return ""
+}
+
+func requestDetails(r *http.Request, status int) *requestInfo {
+	return &requestInfo{Method: limit(r.Method, 32), Route: limit(routeTemplate(r, status), 1024), Status: status}
 }
 
 type requestActivity struct {
@@ -72,12 +85,5 @@ func (c *Client) recordRequest(r *http.Request, m httpsnoop.Metrics) {
 		Duration: m.Duration.Milliseconds(), OccurredAt: time.Now().UTC(),
 	}
 	entry.Attributes.Path = info.Route
-	id := uuid.NewString()
-	body, err := json.Marshal(struct {
-		BatchID string            `json:"batch_id"`
-		Entries []requestActivity `json:"entries"`
-	}{id, []requestActivity{entry}})
-	if err == nil {
-		c.enqueue(delivery{id: id, body: body, activity: true})
-	}
+	c.enqueue(c.requests, job{activity: &entry})
 }

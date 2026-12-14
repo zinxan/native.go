@@ -9,12 +9,11 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
 
-const version = "0.1.0"
+const version = "0.1.1"
 
 // Config describes one Web project. Key is the private Server key.
 type Config struct {
@@ -34,22 +33,19 @@ func FromEnv() (*Client, error) {
 
 // Client is safe for concurrent use. Share one per application and close it at shutdown.
 type Client struct {
-	config  Config
-	queue   chan delivery
-	done    chan struct{}
-	mu      sync.RWMutex
-	flushes sync.WaitGroup
-	closed  bool
-	dropped atomic.Uint64
-	report  Report
+	config           Config
+	events, requests *worker
+	mu               sync.RWMutex
+	flushes          sync.WaitGroup
+	closed           bool
 }
 
-// Report holds cumulative counts since the client started. Each submission is counted once.
+// Report holds cumulative counts since the client started. Each event is counted once, including entries in a batch.
 type Report struct {
 	Accepted, Rejected, Failed, Dropped uint64
 }
 
-// New starts a bounded background sender. Only loopback destinations may use plain HTTP.
+// New starts bounded background delivery. Only loopback destinations may use plain HTTP.
 func New(config Config) (*Client, error) {
 	if config.Key == "" || strings.IndexFunc(config.Key, func(r rune) bool { return r < 33 || r > 126 }) != -1 {
 		return nil, errors.New("nativewatch: a valid Server key is required")
@@ -73,53 +69,45 @@ func New(config Config) (*Client, error) {
 		return nil, errors.New("nativewatch: use HTTPS for remote ingestion")
 	}
 	config.URL = strings.TrimRight(base.String(), "/")
-	c := &Client{config: config, queue: make(chan delivery, 128), done: make(chan struct{})}
-	go c.run(&http.Client{
+	client := &http.Client{
 		Timeout:       5 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	})
+	}
+	c := &Client{config: config}
+	c.events = c.startWorker(client)
+	if config.CaptureRequests {
+		c.requests = c.startWorker(client)
+	}
 	return c, nil
 }
 
-func (c *Client) enqueue(d delivery) error {
+func (c *Client) enqueue(w *worker, item job) error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.closed {
 		return errors.New("nativewatch: client closed")
 	}
 	select {
-	case c.queue <- d:
+	case w.queue <- item:
 		return nil
 	default:
-		c.dropped.Add(1)
+		w.dropped.Add(1)
 		return errors.New("nativewatch: delivery queue full")
 	}
 }
 
-// Flush waits for the worker to finish earlier submissions. Check the report for rejections.
+// Flush waits for earlier events, including any partial batch. Check the report for rejections.
 func (c *Client) Flush(ctx context.Context) (Report, error) {
-	snapshot := make(chan Report, 1)
 	c.mu.RLock()
-	if c.closed {
-		c.mu.RUnlock()
-		return c.wait(ctx)
+	closed := c.closed
+	if !closed {
+		// Register before releasing the lock. A full queue must never block Close
+		// or a handler trying to report another error.
+		c.flushes.Add(1)
+		defer c.flushes.Done()
 	}
-	// Register before releasing the lock. A full queue must never block Close
-	// or a handler trying to report another error.
-	c.flushes.Add(1)
 	c.mu.RUnlock()
-	defer c.flushes.Done()
-	select {
-	case c.queue <- delivery{snapshot: snapshot}:
-	case <-ctx.Done():
-		return Report{}, ctx.Err()
-	}
-	select {
-	case report := <-snapshot:
-		return report, nil
-	case <-ctx.Done():
-		return Report{}, ctx.Err()
-	}
+	return c.wait(ctx, closed)
 }
 
 // Close stops accepting work and waits for queued events. A timed out wait does not cancel delivery.
@@ -129,18 +117,30 @@ func (c *Client) Close(ctx context.Context) (Report, error) {
 		c.closed = true
 		go func() {
 			c.flushes.Wait()
-			close(c.queue)
+			close(c.events.queue)
+			if c.requests != nil {
+				close(c.requests.queue)
+			}
 		}()
 	}
 	c.mu.Unlock()
-	return c.wait(ctx)
+	return c.wait(ctx, true)
 }
 
-func (c *Client) wait(ctx context.Context) (Report, error) {
-	select {
-	case <-c.done:
-		return c.report, nil
-	case <-ctx.Done():
-		return Report{}, ctx.Err()
+func (c *Client) wait(ctx context.Context, closed bool) (Report, error) {
+	var total Report
+	for _, w := range []*worker{c.events, c.requests} {
+		if w == nil {
+			continue
+		}
+		report, err := w.wait(ctx, closed)
+		if err != nil {
+			return Report{}, err
+		}
+		total.Accepted += report.Accepted
+		total.Rejected += report.Rejected
+		total.Failed += report.Failed
+		total.Dropped += report.Dropped
 	}
+	return total, nil
 }

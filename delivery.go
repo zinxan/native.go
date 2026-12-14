@@ -11,10 +11,9 @@ import (
 )
 
 type delivery struct {
-	id       string
-	body     []byte
-	activity bool
-	snapshot chan Report
+	id      string
+	body    []byte
+	entries int
 }
 
 type outcome int
@@ -26,46 +25,36 @@ const (
 	retry
 )
 
-func (c *Client) run(httpClient *http.Client) {
-	defer close(c.done)
-	var resume time.Time
-	for item := range c.queue {
-		c.report.Dropped = c.dropped.Load()
-		if item.snapshot != nil {
-			item.snapshot <- c.report
-			continue
+// Each worker has its own backoff so throttling a batch never delays an error.
+func (w *worker) deliver(item delivery) {
+	status := failed
+	for attempt := 0; attempt < 2; attempt++ {
+		if delay := time.Until(w.resume); delay > 2*time.Second {
+			break
+		} else if delay > 0 {
+			time.Sleep(delay)
 		}
-
-		status := failed
-		for attempt := 0; attempt < 2; attempt++ {
-			// Keep long throttles off the network without blocking shutdown for minutes.
-			if delay := time.Until(resume); delay > 2*time.Second {
-				break
-			} else if delay > 0 {
-				time.Sleep(delay)
-			}
-			var delay time.Duration
-			status, delay = c.send(httpClient, item)
-			if status != retry {
-				break
-			}
-			resume = time.Now().Add(delay)
+		var delay time.Duration
+		status, delay = w.client.send(w.httpClient, item)
+		if status != retry {
+			break
 		}
-		switch status {
-		case accepted:
-			c.report.Accepted++
-		case rejected:
-			c.report.Rejected++
-		default:
-			c.report.Failed++
-		}
+		w.resume = time.Now().Add(delay)
 	}
-	c.report.Dropped = c.dropped.Load()
+	count := uint64(max(1, item.entries))
+	switch status {
+	case accepted:
+		w.report.Accepted += count
+	case rejected:
+		w.report.Rejected += count
+	default:
+		w.report.Failed += count
+	}
 }
 
 func (c *Client) send(client *http.Client, item delivery) (outcome, time.Duration) {
 	path := "/api/v1/occurrences"
-	if item.activity {
+	if item.entries > 0 {
 		path = "/api/v1/activities"
 	}
 	req, err := http.NewRequest(http.MethodPost, c.config.URL+path, bytes.NewReader(item.body))
@@ -91,7 +80,7 @@ func (c *Client) send(client *http.Client, item delivery) (outcome, time.Duratio
 	valid := err == nil && json.Unmarshal(body, &receipt) == nil
 	switch {
 	case res.StatusCode == http.StatusAccepted:
-		if valid && ((item.activity && receipt.Accepted == 1) || (!item.activity && receipt.ID == item.id)) {
+		if valid && ((item.entries > 0 && receipt.Accepted == item.entries) || (item.entries == 0 && receipt.ID == item.id)) {
 			return accepted, 0
 		}
 		return failed, 0

@@ -34,9 +34,12 @@ func main() {
 		}
 		fmt.Fprint(w, id)
 	})
-	mux.HandleFunc("GET /unavailable", func(w http.ResponseWriter, _ *http.Request) {
+	unavailable := func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
-	})
+	}
+	mux.HandleFunc("GET /unavailable", unavailable)
+	mux.HandleFunc("GET /v1/orders/{id}", unavailable)
+	mux.HandleFunc("GET /v2/orders/{id}", unavailable)
 	mux.HandleFunc("POST /panic", func(http.ResponseWriter, *http.Request) {
 		panic("Checkout panic")
 	})
